@@ -13,7 +13,7 @@ fewer of them who thought of your answer, the more it is worth. Rarest answer ta
 - **Play:** https://the-rarity-room.vercel.app
 - **Source:** https://github.com/GekkeTovie/the-rarity-room
 - **Quest:** https://github.com/pollinations/pollinations/issues/23934
-- Built by [GekkeTovie](https://github.com/GekkeTovie). MIT licence.
+- Built by [GekkeTovie](https://github.com/GekkeTovie) · [tovie.it.com](https://tovie.it.com). MIT licence.
 
 ![The Rarity Room landing page](docs/screenshots/desktop.jpg)
 

@@ -747,7 +747,16 @@ export default function App({ signInOutcome }: { signInOutcome: SignInOutcome | 
               Built on Pollinations
             </a>
             <span aria-hidden="true">·</span>
-            <span>MIT · GekkeTovie</span>
+            <span>
+              MIT ·{' '}
+              <a href="https://github.com/GekkeTovie" target="_blank" rel="noopener noreferrer">
+                GekkeTovie
+              </a>{' '}
+              ·{' '}
+              <a href="https://tovie.it.com" target="_blank" rel="noopener noreferrer">
+                tovie.it.com
+              </a>
+            </span>
           </p>
           <p className="footer-note">
             Pollinations is the only backend: sign-in and payment through Pollinations Pay, answers and the crowd panel
