@@ -5,10 +5,9 @@ import {
   MAX_TOTAL,
   QUESTIONS_PER_SITTING,
   buildMarkMessages,
-  buildPanelMessages,
+  buildPanel,
   judgePanel,
   parseMark,
-  parsePanel,
   screenAnswer,
 } from './engine/game';
 import {
@@ -26,10 +25,8 @@ import {
   browserStore,
   clearSitting,
   loadArchive,
-  loadPanel,
   loadSitting,
   saveArchiveEntry,
-  savePanel,
   saveSitting,
 } from './engine/storage';
 import type { AnswerRecord, ArchiveEntry, SittingState } from './engine/types';
@@ -102,7 +99,7 @@ export default function App({ signInOutcome }: { signInOutcome: SignInOutcome | 
   });
 
   const [answer, setAnswer] = useState('');
-  const [busy, setBusy] = useState<null | 'marking' | 'panel'>(null);
+  const [busy, setBusy] = useState<null | 'marking'>(null);
   const [error, setError] = useState<string | null>(null);
   const [needsSignIn, setNeedsSignIn] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -210,27 +207,9 @@ export default function App({ signInOutcome }: { signInOutcome: SignInOutcome | 
       });
       const mark = markRes.data;
 
-      let panel = loadPanel(store, dateKey, question.id);
-      const panelCached = panel !== null;
-      let panelPrompt = 0;
-      let panelCompletion = 0;
-      if (mark.validity !== false && !panel) {
-        setBusy('panel');
-        const panelRes = await chatJson({
-          token: session.token,
-          messages: buildPanelMessages(question.prompt),
-          maxTokens: 900,
-          temperature: 0.8,
-          validate: parsePanel,
-          timeoutMs: 60_000,
-        });
-        panel = panelRes.data;
-        savePanel(store, dateKey, question.id, panel);
-        panelPrompt = panelRes.usage.promptTokens;
-        panelCompletion = panelRes.usage.completionTokens;
-      }
-
-      const panelAnswers: string[] = panel ?? [];
+      // The panel is derived from the UTC day and the question, so every browser gets the same
+      // 24 panellists and the same answer scores the same for every player.
+      const panelAnswers: string[] = mark.validity === false ? [] : buildPanel(dateKey, question);
       const judged = judgePanel(trimmed, panelAnswers, mark.validity);
       const record: AnswerRecord = {
         questionId: question.id,
@@ -248,9 +227,9 @@ export default function App({ signInOutcome }: { signInOutcome: SignInOutcome | 
           markerAttempts,
           validityPrompt: markRes.usage.promptTokens,
           validityCompletion: markRes.usage.completionTokens,
-          panelPrompt,
-          panelCompletion,
-          panelCached,
+          panelPrompt: 0,
+          panelCompletion: 0,
+          panelCached: true,
         },
       };
       const next: SittingState = { ...sitting, records: [...sitting.records, record] };
@@ -504,8 +483,8 @@ export default function App({ signInOutcome }: { signInOutcome: SignInOutcome | 
                 </div>
                 <div className="tonights-price">
                   <p>
-                    <strong>What a night costs:</strong> two small text calls per card with <code>openai/gpt-5.4-nano</code>,
-                    about $0.0005 for a whole night at list prices (checked 23 December 2026). Billed to you, not to us.
+                    <strong>What a night costs:</strong> one small text call per card with <code>openai/gpt-5.4-nano</code>,
+                    about $0.0004 for a whole night at list prices (checked 23 December 2026). Billed to you, not to us.
                   </p>
                 </div>
               </aside>
@@ -759,9 +738,9 @@ export default function App({ signInOutcome }: { signInOutcome: SignInOutcome | 
             </span>
           </p>
           <p className="footer-note">
-            Pollinations is the only backend: sign-in and payment through Pollinations Pay, answers and the crowd panel
-            through <code>openai/gpt-5.4-nano</code>. No server, no database, no tracking. Your token lives in this tab
-            only.
+            Pollinations is the only backend: sign-in and payment through Pollinations Pay, answers through{' '}
+            <code>openai/gpt-5.4-nano</code>. The crowd panel is derived from the UTC day and question. No server, no
+            database, no tracking. Your token lives in this tab only.
           </p>
         </div>
       </footer>

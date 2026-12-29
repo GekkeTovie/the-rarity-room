@@ -1,8 +1,8 @@
 # The Rarity Room — marking guide
 
 This is the whole scoring system in plain words. It matches the code in
-[`src/engine/game.ts`](../src/engine/game.ts) and the two prompts the app sends to
-`openai/gpt-5.4-nano`.
+[`src/engine/game.ts`](../src/engine/game.ts), the marker prompt the app sends to
+`openai/gpt-5.4-nano`, and the deterministic daily panel.
 
 ## 1. A night
 
@@ -13,7 +13,7 @@ This is the whole scoring system in plain words. It matches the code in
   refused locally and cost nothing.
 - 100 points per card, 500 per night.
 
-## 2. Marking a card (call 1 — the marker)
+## 2. Marking a card (the marker call)
 
 The marker receives the question, the sitting's `markingNotes` and the player's answer, and must
 reply with one JSON object:
@@ -44,18 +44,23 @@ The exact system prompt (also in `MARKER_SYSTEM_PROMPT`):
 
 An answer marked `false` scores 0, ends the card and **never polls the panel**.
 
-## 3. The crowd panel (call 2 — only for valid answers)
+## 3. The crowd panel (no model call — only for valid answers)
 
-The panel receives only the question and must answer it as 24 different ordinary people would on a
-quick guess. Ordinary people agree a lot, so exact repeats are allowed and expected.
+The panel is 24 ordinary people answering the same question on a quick guess. It is deterministic
+per UTC day and question: the seed is a hash of `<dateKey>|<questionId>|<prompt>`, so every
+browser gets the same 24 answers and counts, and the same reply scores the same for every player.
+Reloading, leaving and coming back gives the same panel again; no panel call is made and no panel
+is stored.
 
-```json
-{ "answers": ["... 24 short answers, at most 5 words each ..."] }
-```
+The ordinary answers come from the question's optional `panelExamples` list, or from the example
+list in parentheses in its `markingNotes` (e.g. `(watch, handkerchief, coin, key, pipe)`). A seeded
+random draw gives the earlier, more obvious examples most of the 24 seats and shuffles the order of
+the panellists. Two deck questions whose notes name only one answer (`s09q2`, `s23q1`) have a
+small fallback list in `game.ts`. If a question has no list at all, a small neutral pool is used,
+so add an example list to every new question.
 
-Fewer than 24 usable answers, or any other shape, is rejected and retried once. A valid panel is
-cached in `localStorage` under `rarity_panel_v1:<dateKey>:<questionId>` for the rest of the night;
-reloading, leaving and coming back never pays for the same panel twice.
+Older builds could ask a model for the panel; that shape still parses (`{ "answers": [...] }`) but
+the app no longer uses a model for it.
 
 ## 4. Matching one panellist to your answer
 
@@ -128,7 +133,7 @@ Geometric glyphs are used on purpose so the card renders in every font and termi
   "title": "The Greenhouse",
   "theme": "Glass, steam and cuttings",
   "questions": [
-    { "id": "s31q1", "prompt": "Name something you would find in a Victorian greenhouse.", "markingNotes": "Any plausible greenhouse item (pot, watering can, glass pane, staging, seedling). No invented things." }
+    { "id": "s31q1", "prompt": "Name something you would find in a Victorian greenhouse.", "markingNotes": "Any plausible greenhouse item (pot, watering can, glass pane, staging, seedling). No invented things.", "panelExamples": ["pot", "watering can", "seedling", "glass pane", "staging"] }
   ]
 }
 ```
@@ -145,7 +150,7 @@ Rules the app and tests rely on:
 ## 8. Cost and billing
 
 - Marker: `openai/gpt-5.4-nano`, max 320 output tokens, temperature 0.2, JSON object.
-- Panel: the same model, max 900 output tokens, temperature 0.8, JSON object; cached per night.
+- Panel: no model call. Built in the browser from the UTC day and question.
 - Prices checked 23 December 2026 on `GET https://gen.pollinations.ai/models`:
   **$0.15** per million prompt tokens and **$0.9375** per million completion tokens
   (`paid_only: false`, so Quest credit covers it).

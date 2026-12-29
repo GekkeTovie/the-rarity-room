@@ -32,9 +32,10 @@ fewer of them who thought of your answer, the more it is worth. Rarest answer ta
 - **Get a real mark.** Madame Odile's model call returns `valid` (correct / half right / not
   valid), a kind one-sentence reason and a playful remark from her. Bad JSON is retried once.
 - **See the panel of 24.** For every valid answer, a crowd panel of 24 ordinary people answers the
-  same question. Your card shows 24 dots: gold for the same answer, half gold for a partial match,
-  hollow for a different idea, plus what the panellists said most. Invalid answers never poll the
-  panel.
+  same question. The panel is deterministic per UTC day and question: every browser gets the same
+  24 answers, so the same reply scores the same for every player. Your card shows 24 dots: gold
+  for the same answer, half gold for a partial match, hollow for a different idea, plus what the
+  panellists said most. Invalid answers never poll the panel.
 - **Rarer is richer.** Points = `round(100 × (1 − share of the panel that matched))`, minimum 10
   for a valid answer, 0 for an invalid one. Tiers: Rarest ◆ (≤ 12.5 %), Rare ◇ (≤ 30 %),
   Uncommon ○ (≤ 55 %), Ordinary □ (> 55 %), Not valid ×. The full formula is in
@@ -43,7 +44,8 @@ fewer of them who thought of your answer, the more it is worth. Rarest answer ta
   card to copy, the real call count, token counts and cost, and an archive of earlier nights kept
   in this browser.
 - **Resume after a reload.** Each marked card is saved in this browser straight away. The night
-  resumes on the next card, and a cached panel is never paid for twice.
+  resumes on the next card, and the panel is derived again from the same day and question, so it
+  never changes and is never paid for twice.
 - **Try the specimen sitting without an account.** A complete five-card night, written in advance
   by the author, plays through the same scoring code with zero network calls. It is clearly labelled
   as a specimen, costs nothing and is never saved to the archive.
@@ -62,12 +64,12 @@ fewer of them who thought of your answer, the more it is worth. Rarest answer ta
 ## How Pollinations is used
 
 Pollinations is the only backend. Hosting is static (Vercel); there is no server, database or
-function of our own. The browser talks directly to three Pollinations surfaces:
+function of our own. The browser talks directly to Pollinations:
 
 | Purpose | Endpoint | Notes |
 | --- | --- | --- |
 | Sign in / pay | `https://enter.pollinations.ai/authorize`, `/api/oauth/token`, `/api/oauth/userinfo` | OAuth 2.0 authorization code flow with PKCE (`S256`). |
-| Marking and the crowd panel | `POST https://gen.pollinations.ai/v1/chat/completions` | OpenAI-compatible chat completions with `response_format: { "type": "json_object" }`. |
+| Marking | `POST https://gen.pollinations.ai/v1/chat/completions` | OpenAI-compatible chat completions with `response_format: { "type": "json_object" }`. |
 
 ### Models and cost per night
 
@@ -77,15 +79,17 @@ checked **2026-12-23**.
 | Job | Model | Access on that date | Price | Limits in this app |
 | --- | --- | --- | --- | --- |
 | Marker | `openai/gpt-5.4-nano` | Quest credit (`paid_only: false`) | $0.15 prompt / $0.9375 completion | 320 output tokens, temperature 0.2, JSON object. |
-| Crowd panel (24 answers) | `openai/gpt-5.4-nano` | Quest credit (`paid_only: false`) | $0.15 prompt / $0.9375 completion | 900 output tokens, temperature 0.8, JSON object; cached for the rest of the night. |
+
+The crowd panel of 24 makes **no model call**. It is built in the browser from a seed of the UTC
+day and the question, using the ordinary answers listed in the question's marking notes. The same
+day and question always give the same 24 answers and counts for every player.
 
 - A live night makes **one marker call per card** (plus one repair retry only when the reply is not
-  valid JSON), and **one panel call per valid card**. An invalid card makes one call in total.
-  With no invalid cards that is 10 calls; with the cached panel reused it is never more.
-- Rough cost of one valid card: about 450 prompt + 280 completion tokens ≈ **$0.00033**. A
-  whole night is about **$0.0013**. These are list-price estimates, not a bill.
-- The e2e smoke test's synthetic night (see below) used 1,610 prompt and 1,155 completion tokens =
-  $0.001324 at list prices. Those token counts came from the stubbed replies, not from a live run.
+  valid JSON). Five cards make 5 calls, or 6 with one repair retry.
+- Rough cost of one valid card: about 210 prompt + 55 completion tokens ≈ **$0.00008**. A
+  whole night is about **$0.0004**. These are list-price estimates, not a bill.
+- The e2e smoke test's synthetic night (see below) used 1,200 prompt and 287 completion tokens =
+  $0.000449 at list prices. Those token counts came from the stubbed marker replies, not from a live run.
 
 ### Sign-in and payment
 
@@ -137,7 +141,7 @@ cd the-rarity-room
 npm install
 npm run dev        # http://localhost:3009
 npm run typecheck  # tsc -b
-npm test           # vitest run (38 tests in 2 files)
+npm test           # vitest run (44 tests in 2 files)
 npm run build      # tsc -b && vite build
 npm run preview    # serve dist on http://localhost:4178
 ```
@@ -151,9 +155,11 @@ npm run build
 node e2e/smoke.mjs
 ```
 
-In this cloud VM Playwright lives in `/tmp/pw` and Chromium needs the local sysroot env:
+In this cloud VM Playwright lives in `/tmp/pw`, the browser in `/tmp/ms-playwright`, and Chromium
+needs the local sysroot env:
 
 ```bash
+PLAYWRIGHT_BROWSERS_PATH=/tmp/ms-playwright \
 FONTCONFIG_FILE=/tmp/fonts.conf \
 LD_LIBRARY_PATH=/tmp/sysroot/usr/lib/x86_64-linux-gnu:/tmp/sysroot/lib/x86_64-linux-gnu \
 NODE_PATH=/tmp/pw/node_modules \
@@ -170,14 +176,15 @@ What the smoke test proves (and writes to `e2e/report.json`):
 2. **Specimen sitting:** all five cards play to 292/500 with 1 sash, the expected tiers
    (Rarest, Rare, Uncommon, Ordinary, Not valid) and the share card `◆◇○□× 292/500`, with
    **zero network calls** and no archive write.
-3. **Signed-in desktop with a stubbed chat endpoint:** a full live night runs. It plays a valid
-   card (2 calls, 24 dots, +100), an invalid card (1 call, no panel, +0), a partial-mark card with
-   14 exact panellist matches (+42, Ordinary), a rarest card (+100), and a card whose first marker
-   reply is broken JSON and is repaired by the single retry (+50, Uncommon). It checks every call
-   is authenticated, uses `openai/gpt-5.4-nano` with `json_object`, resumes at card 2 after a
-   reload with no extra calls, finishes at 292/500 with 2 sashes, the share card, the copy button
-   and clipboard content, the 10-call usage line, the archive entry, the cleared draft and the
-   empty-room state afterwards. Zero console errors or page errors.
+3. **Signed-in desktop with a stubbed marker endpoint:** a full live night runs. It plays a valid
+   card (1 call, 24 dots), an invalid card (1 call, no panel, +0), a partial-mark card, a valid
+   card, and a card whose first marker reply is broken JSON and is repaired by the single retry.
+   Every dot and score is checked against the deterministic panel for today's UTC sitting. It
+   checks every call is authenticated, uses `openai/gpt-5.4-nano` with `json_object`, makes no
+   panel model call, resumes at card 2 after a reload with the same panel and score and no extra
+   calls, then checks the final ledger, share card, copy button, 6-call usage line, archive entry,
+   cleared draft and empty-room state. A fresh browser context plays card 1 again and gets the same
+   panel and score. Zero console errors or page errors.
 4. **Mobile (390×844) with the same stub:** a full night runs with no horizontal overflow, no tap
    target under 36 px and zero console errors.
 5. **Anonymous probe:** a fresh anonymous call to the chat endpoint from the browser is recorded
@@ -189,13 +196,13 @@ Screenshots in `docs/screenshots/` are produced by this script (`desktop.jpg`, `
 
 ## Development status
 
-Checked locally on 2026-12-23:
+Checked locally on 2026-12-29:
 
 - `npm run typecheck` (strict TypeScript) passes.
-- `npm test` passes 38 tests in 2 files (normalization and matching, scoring and tier bands,
-  marker and panel parsing, prompt builders, the hand-written specimen, the deck validator, UTC
-  day seeding, picks and wrap-around, panel cache, draft save/resume/clear, archive ordering and
-  cap, storage failure tolerance).
+- `npm test` passes 44 tests in 2 files (normalization and matching, scoring and tier bands,
+  marker and panel parsing, prompt builders, the deterministic daily panel and reload stability,
+  the hand-written specimen, the deck validator, UTC day seeding, picks and wrap-around, panel
+  cache, draft save/resume/clear, archive ordering and cap, storage failure tolerance).
 - `npm run build` passes.
 - `node e2e/smoke.mjs` exits 0 with zero failures and zero console/page errors on desktop and
   mobile, as described above.
@@ -207,9 +214,8 @@ Checked locally on 2026-12-23:
   archive and clipboard behaviour. An anonymous `POST /v1/chat/completions` from the browser got
   **HTTP 401 "A valid API key is required"**, which is why a live night needs sign-in and why the
   signed-out path is the hand-written specimen rather than a keyless model trial.
-- **Not yet tested live:** a real signed-in night against Pollinations (real marks, real panel
-  answers, real latency and cost), a real token exchange and spend through Pollinations Pay, and
+- **Not yet tested live:** a real signed-in night against Pollinations (real marks, real latency
+  and cost), a real token exchange and spend through Pollinations Pay, and
   browsers other than Chromium. All model replies in the browser test were stubbed through
   `page.route`; the request shapes are real.
-- The live URL above is the planned Vercel address; it is not live until the repository is
-  deployed.
+- The live URL above is deployed on Vercel from `main`.

@@ -5,6 +5,7 @@
  * Needs Playwright + Chromium. This workspace keeps them in /tmp/pw:
  *   const require = createRequire('/tmp/pw/package.json'); require('playwright')
  * On the cloud VM (Ubuntu without root), run it with the local sysroot env:
+ *   PLAYWRIGHT_BROWSERS_PATH=/tmp/ms-playwright \
  *   FONTCONFIG_FILE=/tmp/fonts.conf \
  *   LD_LIBRARY_PATH=/tmp/sysroot/usr/lib/x86_64-linux-gnu:/tmp/sysroot/lib/x86_64-linux-gnu \
  *   node e2e/smoke.mjs
@@ -14,8 +15,9 @@
  *     Pollinations OAuth code flow with PKCE and the right params, and the hand-written specimen
  *     sitting plays all five cards to a 292/500 ledger with zero network calls and zero archive writes.
  *  2. Signed-in desktop with a stubbed chat endpoint: a full live night runs (valid, invalid,
- *     partial marks, a bad-JSON repair retry, cached panels, reload resume), the ledger shows
- *     292/500, 2 sashes, the share grid, the usage/cost line, the archive entry and the copy button.
+ *     partial marks, a bad-JSON repair retry, reload resume), scores against the deterministic daily
+ *     panel (no panel model call), the share grid, the usage/cost line, the archive entry and the
+ *     copy button. A fresh browser gets the same panel and score for the same day and answer.
  *  3. Mobile (390x844) signed-in stub: a full night runs without horizontal overflow or small tap targets.
  *  4. Anonymous probe: a fresh anonymous chat call from the browser is recorded in the report.
  *     A real signed-in night is NOT tested here (no Pollinations key exists in this VM).
@@ -25,6 +27,7 @@ import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildPanel, judgePanel, tierSquare } from '../src/engine/game.ts';
 
 const requirePlaywright = createRequire('/tmp/pw/package.json');
 const { chromium } = requirePlaywright('playwright');
@@ -55,32 +58,20 @@ const Q_ANSWERS = [
   { answer: 'a silver tureen', validity: true, reason: 'A tureen is a container used to serve soup.', remark: 'A silver tureen! Grand and entirely correct.' },
 ];
 
-/** Panels handed out in order: one per valid card (card 1, 3, 4, 5). */
-const PANELS = [
-  // Card 1 ("carrot"): nothing like carrot -> 0 matches -> 100 points, rarest.
-  [
-    'onion', 'onion', 'onion', 'onion', 'onion', 'potato', 'potato', 'potato', 'potato', 'corn', 'corn', 'corn',
-    'sweet potato', 'sweet potato', 'peas', 'peas', 'peas', 'pumpkin', 'pumpkin', 'parsnip', 'parsnip', 'beetroot',
-    'turnip', 'leek',
-  ],
-  // Card 3 ("gazpacho"): 14 exact matches -> 14/24 -> 42 points, ordinary.
-  [
-    'gazpacho', 'gazpacho', 'gazpacho', 'gazpacho', 'gazpacho', 'gazpacho', 'gazpacho', 'gazpacho', 'gazpacho',
-    'gazpacho', 'gazpacho', 'gazpacho', 'gazpacho', 'gazpacho', 'vichyssoise', 'vichyssoise', 'vichyssoise',
-    'vichyssoise', 'soup', 'soup', 'soup', 'cold soup', 'cold soup', 'cold soup',
-  ],
-  // Card 4 ("dash"): no match -> 100 points, rarest.
-  [
-    'drop', 'drop', 'drop', 'drop', 'drop', 'drop', 'drop', 'drop', 'splash', 'splash', 'splash', 'splash', 'splash',
-    'drip', 'drip', 'drip', 'drip', 'drip', 'spoonful', 'spoonful', 'spoonful', 'trickle', 'trickle', 'trickle',
-  ],
-  // Card 5 ("a silver tureen"): all 24 say "a tureen" -> 24 half matches -> 12/24 -> 50 points, uncommon.
-  Array.from({ length: 24 }, () => 'a tureen'),
-];
-const EXPECTED_POINTS = [100, 0, 42, 100, 50];
-const EXPECTED_TIERS = ['rarest', 'invalid', 'ordinary', 'rarest', 'uncommon'];
-const EXPECTED_TOTAL = 292;
-const EXPECTED_GRID = '◆×□◆○ 292/500';
+/** The daily panel is deterministic: derive today's expected panel and score from day + question. */
+const EXPECTED = Q_ANSWERS.map((item, index) => {
+  const question = todaysSitting.questions[index];
+  const panel = item.validity === false ? [] : buildPanel(todayKey, question);
+  const judged = judgePanel(item.answer, panel, item.validity);
+  return { panel, judged };
+});
+const EXPECTED_POINTS = EXPECTED.map((item) => item.judged.points);
+const EXPECTED_TIERS = EXPECTED.map((item) => item.judged.tier);
+const EXPECTED_TOTAL = EXPECTED_POINTS.reduce((sum, points) => sum + points, 0);
+const EXPECTED_SQUARES = EXPECTED_TIERS.map(tierSquare).join('');
+const EXPECTED_GRID = `${EXPECTED_SQUARES} ${EXPECTED_TOTAL}/500`;
+const EXPECTED_SASHES = EXPECTED.filter((item) => item.judged.tier === 'rarest').length;
+const EXPECTED_CALLS = 6; // five markers, plus one repair retry on card 5
 
 function assert(condition, message) {
   if (!condition) throw new Error(`ASSERT: ${message}`);
@@ -166,12 +157,11 @@ async function injectTestSession(context) {
 }
 
 /**
- * Stub the Pollinations chat endpoint. Marker or panel is told apart by the system prompt; the
- * marker is told apart by the player answer; panels are handed out in order. One deliberate bad
- * reply for the fifth card proves the JSON repair retry.
+ * Stub the Pollinations chat endpoint. Marker calls are told apart by the player answer. A panel
+ * call is recorded as unexpected: the panel is deterministic and makes no model call. One
+ * deliberate bad reply for the fifth card proves the JSON repair retry.
  */
 async function installStubChat(page, log) {
-  let panelIndex = 0;
   let violetAttempts = 0;
   await page.route('**/gen.pollinations.ai/**', async (route) => {
     const request = route.request();
@@ -214,14 +204,8 @@ async function installStubChat(page, log) {
     await new Promise((r) => setTimeout(r, 60));
 
     if (isPanel) {
-      const panel = PANELS[panelIndex];
-      panelIndex += 1;
-      if (!panel) {
-        log.unexpectedApi.push('Ran out of stubbed panels');
-        await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { message: 'no panel left' } }) });
-        return;
-      }
-      await route.fulfill(chatEnvelope(JSON.stringify({ answers: panel }), 140, 220));
+      log.unexpectedApi.push('Panel model call should not happen: the panel is deterministic per day and question');
+      await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { message: 'panel call not expected' } }) });
       return;
     }
 
@@ -288,6 +272,7 @@ const report = {
   signedOut: {},
   specimen: {},
   signedInDesktop: {},
+  determinism: {},
   mobile: {},
   anonymousProbe: {},
   liveSignedIn: { state: 'not-tested', reason: 'No Pollinations key exists in this VM. Anonymous calls return 401; live model replies are stubbed.' },
@@ -451,35 +436,39 @@ try {
     assert((await page.locator('#answer-error').innerText()).includes('too short'), 'one-letter answer should be refused locally');
     assert(log.calls.length === 0, 'local refusals must make zero model calls');
 
-    // Card 1: valid, rarest.
+    // Card 1: valid. Points and dots must match today's deterministic panel.
     await page.locator('#answer-input').fill(Q_ANSWERS[0].answer);
     await page.getByRole('button', { name: 'Hand it to Madame Odile' }).click();
     await page.locator('.verdict-card').waitFor({ state: 'visible', timeout: 15000 });
     assert((await page.locator('.ink-stamp').innerText()).trim().toLowerCase() === 'correct', 'card 1 stamp should be Correct');
     assert((await page.locator('.verdict-answer').innerText()).includes('carrot'), 'card 1 answer missing');
     assert((await page.locator('.verdict-remark').innerText()).includes('Sweet, orange and correct'), 'card 1 remark missing');
-    assert((await page.locator('.score-value').innerText()).trim() === '+100', 'card 1 should score +100');
-    assert(canonTier(await page.locator('.verdict-score .tier-badge').innerText()) === 'rarest', 'card 1 should be rarest');
-    assert((await page.locator('.verdict-score .score-line').innerText()).includes('sash is yours'), 'card 1 sash line missing');
+    assert((await page.locator('.score-value').innerText()).trim() === `+${EXPECTED_POINTS[0]}`, `card 1 should score +${EXPECTED_POINTS[0]}`);
+    assert(canonTier(await page.locator('.verdict-score .tier-badge').innerText()) === EXPECTED_TIERS[0], `card 1 should be ${EXPECTED_TIERS[0]}`);
+    if (EXPECTED_TIERS[0] === 'rarest') assert((await page.locator('.verdict-score .score-line').innerText()).includes('sash is yours'), 'card 1 sash line missing');
     assert((await page.locator('.panel-dot').count()) === 24, 'card 1 should show 24 panel dots');
-    assert((await page.locator('.panel-dot.dot-none').count()) === 24, 'card 1 should have 0 matching panellists');
-    assert((await page.locator('.panel-count').innerText()).includes('0 of 24 said the same'), 'card 1 panel count wrong');
+    assert((await page.locator('.panel-dot.dot-full').count()) === EXPECTED[0].judged.full, 'card 1 full dots should match the daily panel');
+    assert((await page.locator('.panel-dot.dot-half').count()) === EXPECTED[0].judged.half, 'card 1 half dots should match the daily panel');
+    assert((await page.locator('.panel-count').innerText()).includes(`${EXPECTED[0].judged.full} of 24 said the same`), 'card 1 panel count wrong');
     assert((await page.locator('.ribbon-done').count()) === 1, 'ribbon should show card 1 done');
-    assert((await page.locator('.ribbon-done .ribbon-label').innerText()).toLowerCase().includes('+100 pts'), 'ribbon should show +100 pts');
-    assert(log.calls.length === 2, `card 1 should make 2 calls (marker + panel), got ${log.calls.length}`);
+    assert((await page.locator('.ribbon-done .ribbon-label').innerText()).toLowerCase().includes(`+${EXPECTED_POINTS[0]} pts`), 'ribbon should show card 1 points');
+    assert(log.calls.length === 1, `card 1 should make 1 call (marker only), got ${log.calls.length}`);
     assert(log.calls.every((c) => c.hasAuth && c.authPrefix.startsWith('Bearer sk_t')), 'calls must send the player key as a Bearer token');
     assert(log.calls.every((c) => c.model === 'openai/gpt-5.4-nano' && c.json === 'json_object'), 'calls must use gpt-5.4-nano in JSON mode');
     await page.locator('.verdict-card').scrollIntoViewIfNeeded();
     report.screenshots.push(await shot(page, 'desktop-verdict.jpg', { quality: 62 }));
 
-    // Next card, then reload: the night resumes at card 2 and card 1 stays marked with no new calls.
+    // Next card, then reload: the night resumes at card 2 and card 1 stays marked with the same panel and score.
     await page.getByRole('button', { name: 'Next card' }).click();
     assert((await page.locator('.card-kicker').innerText()).toLowerCase().includes('card 2 of 5'), 'should move to card 2');
     await page.reload({ waitUntil: 'networkidle' });
     await page.locator('.question-card').waitFor({ state: 'visible' });
     assert((await page.locator('.card-kicker').innerText()).toLowerCase().includes('card 2 of 5'), 'reload should resume at card 2');
     assert((await page.locator('.ribbon-done').count()) === 1, 'reload should keep card 1 marked');
-    assert(log.calls.length === 2, 'reload must not repeat model calls');
+    assert(log.calls.length === 1, 'reload must not repeat model calls');
+    const savedAfterReload = await page.evaluate(() => JSON.parse(localStorage.getItem(`rarity_sitting_v1:${new Date().toISOString().slice(0, 10)}`) ?? 'null'));
+    assert(JSON.stringify(savedAfterReload.records[0].panel) === JSON.stringify(EXPECTED[0].panel), 'reload should keep the same panel');
+    assert(savedAfterReload.records[0].points === EXPECTED_POINTS[0], 'reload should keep the same score');
 
     // Card 2: invalid -> 0 points, no panel call, 1 call only.
     await page.locator('#answer-input').fill(Q_ANSWERS[1].answer);
@@ -490,54 +479,57 @@ try {
     assert(canonTier(await page.locator('.verdict-score .tier-badge').innerText()) === 'invalid', 'card 2 should be invalid');
     assert((await page.locator('.panel-empty-note').count()) === 1, 'invalid card should not poll the panel');
     assert((await page.locator('.panel-dot').count()) === 0, 'invalid card should show no dots');
-    assert(log.calls.length === 3, `card 2 should make 1 call (no panel), total 3, got ${log.calls.length}`);
+    assert(log.calls.length === 2, `card 2 should make 1 call (no panel), total 2, got ${log.calls.length}`);
     await page.getByRole('button', { name: 'Next card' }).click();
 
-    // Card 3: partial mark, ordinary answer -> 42.
+    // Card 3: partial mark. Score and panel come from today's deterministic panel.
     await page.locator('#answer-input').fill(Q_ANSWERS[2].answer);
     await page.getByRole('button', { name: 'Hand it to Madame Odile' }).click();
     await page.locator('.verdict-card').waitFor({ state: 'visible', timeout: 15000 });
     assert((await page.locator('.ink-stamp').innerText()).trim().toLowerCase() === 'half right', 'card 3 stamp should be Half right');
-    assert((await page.locator('.score-value').innerText()).trim() === '+42', 'card 3 should score +42');
-    assert(canonTier(await page.locator('.verdict-score .tier-badge').innerText()) === 'ordinary', 'card 3 should be ordinary');
-    assert((await page.locator('.panel-dot.dot-full').count()) === 14, 'card 3 should show 14 full dots');
-    assert((await page.locator('.panel-count').innerText()).includes('14 of 24 said the same'), 'card 3 panel count wrong');
-    assert(log.calls.length === 5, `card 3 should make 2 calls, total 5, got ${log.calls.length}`);
+    assert((await page.locator('.score-value').innerText()).trim() === `+${EXPECTED_POINTS[2]}`, `card 3 should score +${EXPECTED_POINTS[2]}`);
+    assert(canonTier(await page.locator('.verdict-score .tier-badge').innerText()) === EXPECTED_TIERS[2], `card 3 should be ${EXPECTED_TIERS[2]}`);
+    assert((await page.locator('.panel-dot.dot-full').count()) === EXPECTED[2].judged.full, 'card 3 full dots should match the daily panel');
+    assert((await page.locator('.panel-dot.dot-half').count()) === EXPECTED[2].judged.half, 'card 3 half dots should match the daily panel');
+    assert((await page.locator('.panel-count').innerText()).includes(`${EXPECTED[2].judged.full} of 24 said the same`), 'card 3 panel count wrong');
+    assert(log.calls.length === 3, `card 3 should make 1 call, total 3, got ${log.calls.length}`);
     await page.getByRole('button', { name: 'Next card' }).click();
 
-    // Card 4: valid, rarest -> 100.
+    // Card 4: valid. Score and panel come from today's deterministic panel.
     await page.locator('#answer-input').fill(Q_ANSWERS[3].answer);
     await page.getByRole('button', { name: 'Hand it to Madame Odile' }).click();
     await page.locator('.verdict-card').waitFor({ state: 'visible', timeout: 15000 });
-    assert((await page.locator('.score-value').innerText()).trim() === '+100', 'card 4 should score +100');
-    assert(canonTier(await page.locator('.verdict-score .tier-badge').innerText()) === 'rarest', 'card 4 should be rarest');
-    assert(log.calls.length === 7, `card 4 should make 2 calls, total 7, got ${log.calls.length}`);
+    assert((await page.locator('.score-value').innerText()).trim() === `+${EXPECTED_POINTS[3]}`, `card 4 should score +${EXPECTED_POINTS[3]}`);
+    assert(canonTier(await page.locator('.verdict-score .tier-badge').innerText()) === EXPECTED_TIERS[3], `card 4 should be ${EXPECTED_TIERS[3]}`);
+    assert((await page.locator('.panel-dot.dot-full').count()) === EXPECTED[3].judged.full, 'card 4 full dots should match the daily panel');
+    assert(log.calls.length === 4, `card 4 should make 1 call, total 4, got ${log.calls.length}`);
     await page.getByRole('button', { name: 'Next card' }).click();
 
-    // Card 5: first marker reply is broken JSON, chatJson retries once; uncommon -> 50.
+    // Card 5: first marker reply is broken JSON, chatJson retries once.
     await page.locator('#answer-input').fill(Q_ANSWERS[4].answer);
     await page.getByRole('button', { name: 'Hand it to Madame Odile' }).click();
     await page.locator('.verdict-card').waitFor({ state: 'visible', timeout: 15000 });
     assert((await page.locator('.ink-stamp').innerText()).trim().toLowerCase() === 'correct', 'card 5 stamp should be Correct');
-    assert((await page.locator('.score-value').innerText()).trim() === '+50', 'card 5 should score +50');
-    assert(canonTier(await page.locator('.verdict-score .tier-badge').innerText()) === 'uncommon', 'card 5 should be uncommon');
-    assert((await page.locator('.panel-dot.dot-half').count()) === 24, 'card 5 should show 24 half dots');
+    assert((await page.locator('.score-value').innerText()).trim() === `+${EXPECTED_POINTS[4]}`, `card 5 should score +${EXPECTED_POINTS[4]}`);
+    assert(canonTier(await page.locator('.verdict-score .tier-badge').innerText()) === EXPECTED_TIERS[4], `card 5 should be ${EXPECTED_TIERS[4]}`);
+    assert((await page.locator('.panel-dot.dot-full').count()) === EXPECTED[4].judged.full, 'card 5 full dots should match the daily panel');
+    assert((await page.locator('.panel-dot.dot-half').count()) === EXPECTED[4].judged.half, 'card 5 half dots should match the daily panel');
     const card5Markers = log.calls.filter((c) => c.kind === 'marker' && c.answer === 'a silver tureen');
     assert(card5Markers.length === 2, `card 5 marker should be tried twice (bad JSON then good), got ${card5Markers.length}`);
-    assert(log.calls.length === 10, `card 5 should make 3 calls (2 marker + 1 panel), total 10, got ${log.calls.length}`);
-    assert(log.calls.filter((c) => c.kind === 'panel').length === 4, 'expected 4 panel calls in total (cached on the invalid card)');
+    assert(log.calls.length === EXPECTED_CALLS, `card 5 should make 2 marker calls, total ${EXPECTED_CALLS}, got ${log.calls.length}`);
+    assert(log.calls.filter((c) => c.kind === 'panel').length === 0, 'the panel must not make a model call');
     assert(log.unexpectedApi.length === 0, `unexpected API calls: ${log.unexpectedApi.join('; ')}`);
 
     // Finish the night.
     await page.getByRole('button', { name: 'Finish the night' }).click();
     await page.locator('.final-card').waitFor({ state: 'visible' });
-    assert((await page.locator('.final-score-value').innerText()).trim() === String(EXPECTED_TOTAL), 'final total should be 292');
+    assert((await page.locator('.final-score-value').innerText()).trim() === String(EXPECTED_TOTAL), 'final total should match the deterministic panels');
     const finalText = await page.locator('.final-card').innerText();
-    assert(finalText.toLowerCase().includes('2 sashes'), 'final should show 2 sashes');
+    assert(finalText.toLowerCase().includes(`${EXPECTED_SASHES} sash`), `final should show ${EXPECTED_SASHES} sash(es)`);
     assert((await page.locator('.final-row').count()) === 5, 'final ledger should list 5 cards');
-    assert((await page.locator('.final-squares').innerText()).replace(/\s+/g, '') === '◆×□◆○', 'final squares wrong');
+    assert((await page.locator('.final-squares').innerText()).replace(/\s+/g, '') === EXPECTED_SQUARES, 'final squares wrong');
     assert((await page.locator('.share-grid').innerText()).includes(EXPECTED_GRID), 'live share grid wrong');
-    assert(finalText.includes('10 model calls'), `usage line should state 10 calls: ${finalText.slice(-400)}`);
+    assert(finalText.includes(`${EXPECTED_CALLS} model calls`), `usage line should state ${EXPECTED_CALLS} calls: ${finalText.slice(-400)}`);
     assert(finalText.includes('openai/gpt-5.4-nano') && finalText.includes('$0.00'), 'usage line should show model and cost');
     const rowPoints = await page.locator('.final-row-points').allInnerTexts();
     assert(JSON.stringify(rowPoints.map((t) => Number(t.replace('+', '')))) === JSON.stringify(EXPECTED_POINTS), `final row points wrong: ${rowPoints.join(', ')}`);
@@ -568,12 +560,13 @@ try {
     await page.locator('.hero').waitFor({ state: 'visible' });
     assert((await page.getByRole('button', { name: "Take a seat at tonight's table" }).count()) === 1, 'hero should offer a fresh seat after finishing');
     assert((await page.locator('.archive-section .archive-row').count()) === 1, 'landing should list the finished night');
-    assert((await page.locator('.archive-section').innerText()).includes('292'), 'archive row should show the total');
+    assert((await page.locator('.archive-section').innerText()).includes(String(EXPECTED_TOTAL)), 'archive row should show the total');
 
     report.signedInDesktop = {
       calls: log.calls.map((c) => ({ kind: c.kind, answer: c.answer, model: c.model, json: c.json })),
       totalPoints: EXPECTED_TOTAL,
       tiers: EXPECTED_TIERS,
+      points: EXPECTED_POINTS,
       grid: EXPECTED_GRID,
       clipboard: clip.split('\n')[0],
       archiveEntry: { dateKey: stored.archive[0].dateKey, title: stored.archive[0].title, total: stored.archive[0].total },
@@ -581,6 +574,33 @@ try {
     };
     assert(errors.length === 0, `signed-in desktop console/page errors: ${errors.join(' | ')}`);
     report.signedInDesktop.ok = true;
+    await context.close();
+  }
+
+  // ------------------------------------------------------------------ 2b. Fresh browser, same day and answer -> same panel and score
+  {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 });
+    await injectTestSession(context);
+    const page = await context.newPage();
+    const errors = attachErrorCollectors(page);
+    const log = { calls: [], unexpectedApi: [], requested: [] };
+    await installStubChat(page, log);
+    await page.goto(BASE, { waitUntil: 'networkidle' });
+    await page.evaluate(() => localStorage.clear());
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.getByRole('button', { name: "Take a seat at tonight's table" }).click();
+    await page.locator('.question-card').waitFor({ state: 'visible' });
+    await page.locator('#answer-input').fill(Q_ANSWERS[0].answer);
+    await page.getByRole('button', { name: 'Hand it to Madame Odile' }).click();
+    await page.locator('.verdict-card').waitFor({ state: 'visible', timeout: 15000 });
+    assert((await page.locator('.score-value').innerText()).trim() === `+${EXPECTED_POINTS[0]}`, 'fresh browser should give the same score');
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem(`rarity_sitting_v1:${new Date().toISOString().slice(0, 10)}`) ?? 'null'));
+    assert(JSON.stringify(saved.records[0].panel) === JSON.stringify(EXPECTED[0].panel), 'fresh browser should get the same panel');
+    assert(saved.records[0].points === EXPECTED_POINTS[0], 'fresh browser should store the same score');
+    assert(log.unexpectedApi.length === 0, `fresh browser unexpected API calls: ${log.unexpectedApi.join('; ')}`);
+    assert(errors.length === 0, `fresh browser console/page errors: ${errors.join(' | ')}`);
+    report.determinism = { answer: Q_ANSWERS[0].answer, points: EXPECTED_POINTS[0], panel: EXPECTED[0].panel, consoleErrors: errors };
+    report.determinism.ok = true;
     await context.close();
   }
 
@@ -641,7 +661,7 @@ try {
     });
     const small = tapTargets.filter((t) => t.h < 36);
     assert(small.length === 0, `tap targets under 36px: ${JSON.stringify(small)}`);
-    assert(log.calls.length === 10, `mobile night should make 10 calls, got ${log.calls.length}`);
+    assert(log.calls.length === EXPECTED_CALLS, `mobile night should make ${EXPECTED_CALLS} calls, got ${log.calls.length}`);
     assert(log.unexpectedApi.length === 0, `mobile unexpected API calls: ${log.unexpectedApi.join('; ')}`);
     report.mobile = { totalPoints: EXPECTED_TOTAL, calls: log.calls.length, smallTapTargets: small, consoleErrors: errors };
     assert(errors.length === 0, `mobile console/page errors: ${errors.join(' | ')}`);

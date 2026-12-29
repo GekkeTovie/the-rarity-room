@@ -1,4 +1,4 @@
-import type { AnswerRecord, Mark, PanelResult, RarityTier, Validity } from './types';
+import type { AnswerRecord, Mark, PanelResult, Question, RarityTier, Validity } from './types';
 
 export const PANEL_SIZE = 24;
 export const QUESTIONS_PER_SITTING = 5;
@@ -236,6 +236,110 @@ export function buildPanelMessages(questionPrompt: string): ChatLikeMessage[] {
     { role: 'system', content: PANEL_SYSTEM_PROMPT },
     { role: 'user', content: `Question: ${questionPrompt}\n\nGive the 24 panellist answers.` },
   ];
+}
+
+export type PanelQuestion = Pick<Question, 'id' | 'prompt' | 'markingNotes'> & { panelExamples?: string[] };
+
+/** Deck questions whose marking notes name only one answer, so the panel needs a few ordinary options. */
+const FALLBACK_PANEL_EXAMPLES: Record<string, string[]> = {
+  s09q2: ['happy birthday', 'twinkle twinkle', 'jingle bells', 'row row row your boat', 'frere jacques', 'amazing grace'],
+  s23q1: ['green', 'lime green', 'olive', 'grass green', 'emerald', 'leaf green'],
+};
+
+/** FNV-1a hash: a small, stable 32-bit seed for the daily panel. */
+function hashSeed(text: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/** Mulberry32: a tiny deterministic PRNG so every browser draws the same panel. */
+function seededRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** The panel seed comes from the UTC day and the question only, never from the browser or clock. */
+export function panelSeed(dateKey: string, question: Pick<PanelQuestion, 'id' | 'prompt'>): number {
+  return hashSeed(`${dateKey}|${question.id}|${question.prompt}`);
+}
+
+function cleanPanelOption(raw: string): string {
+  return raw.toLowerCase().replace(/[.!?]+$/g, '').replace(/\s+/g, ' ').trim();
+}
+
+/** Ordinary answers for a question come from its optional panelExamples or the example list in its marking notes. */
+export function extractPanelPool(question: PanelQuestion): string[] {
+  const candidates: string[] = [];
+  if (Array.isArray(question.panelExamples)) candidates.push(...question.panelExamples);
+  for (const match of question.markingNotes.matchAll(/\(([^()]+)\)/g)) {
+    const parts = match[1]
+      .split(/,|;|\s+or\s+/)
+      .map(cleanPanelOption)
+      .filter((item) => item.length > 0);
+    if (parts.length >= 2) candidates.push(...parts);
+  }
+  if (candidates.length === 0 && FALLBACK_PANEL_EXAMPLES[question.id]) candidates.push(...FALLBACK_PANEL_EXAMPLES[question.id]);
+  if (candidates.length === 0) {
+    const firstSentence = question.markingNotes.split(/[.!?]/)[0] ?? '';
+    const parts = firstSentence
+      .split(/,|\s+or\s+/)
+      .map(cleanPanelOption)
+      .filter((item) => item.length > 0);
+    if (parts.length >= 2) candidates.push(...parts);
+  }
+  const seen = new Set<string>();
+  const pool: string[] = [];
+  for (const candidate of candidates) {
+    const key = normalizeAnswer(candidate);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    pool.push(cleanPanelOption(candidate));
+  }
+  return pool.length >= 2 ? pool : ['no idea', 'not sure', 'something else'];
+}
+
+/**
+ * Build the crowd panel of 24 for one question on one UTC day. Pure and deterministic:
+ * the same day and question always give the same answers and counts, so the same reply
+ * scores the same for every player. Ordinary answers repeat, with the first examples
+ * (the most obvious ones) winning most of the 24 seats.
+ */
+export function buildPanel(dateKey: string, question: PanelQuestion): string[] {
+  const pool = extractPanelPool(question);
+  const random = seededRandom(panelSeed(dateKey, question));
+  const weights = pool.map((_answer, index) => Math.pow(0.68, index) * (0.35 + random() * 1.3));
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  const quotas = weights.map((weight) => (weight / totalWeight) * PANEL_SIZE);
+  const counts = quotas.map((quota) => Math.floor(quota));
+  let remaining = PANEL_SIZE - counts.reduce((sum, count) => sum + count, 0);
+  const order = quotas
+    .map((quota, index) => ({ index, fraction: quota - Math.floor(quota) }))
+    .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+  let cursor = 0;
+  while (remaining > 0) {
+    counts[order[cursor % order.length].index] += 1;
+    remaining -= 1;
+    cursor += 1;
+  }
+  const answers: string[] = [];
+  counts.forEach((count, index) => {
+    for (let i = 0; i < count; i += 1) answers.push(pool[index]);
+  });
+  for (let i = answers.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(random() * (i + 1));
+    [answers[i], answers[j]] = [answers[j], answers[i]];
+  }
+  return answers;
 }
 
 export function totalOf(records: AnswerRecord[]): number {

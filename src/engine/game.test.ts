@@ -1,16 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import { buildSpecimenRecords, SPECIMEN } from '../data/specimen';
+import { deck } from './deck';
 import { shareGrid, finalLine } from './share';
 import {
   PANEL_SIZE,
   buildMarkMessages,
+  buildPanel,
   buildPanelMessages,
   countSashes,
+  extractPanelPool,
   judgePanel,
   matchWeight,
   normalizeAnswer,
   odileTierLine,
   parseMark,
+  panelSeed,
   parsePanel,
   pointsFor,
   screenAnswer,
@@ -19,6 +23,9 @@ import {
   tierSquare,
   totalOf,
 } from './game';
+
+import { loadSitting, memoryStore, saveSitting } from './storage';
+import type { SittingState } from './types';
 
 function panel24(seed: string, overrides: Record<string, number>): string[] {
   const out: string[] = [];
@@ -182,6 +189,67 @@ describe('prompt builders', () => {
     expect(messages[0].content).toContain('24');
     expect(messages[0].content).toContain('"answers"');
     expect(messages[1].content).toContain('Question: Name a tool.');
+  });
+});
+
+describe('daily deterministic crowd panel', () => {
+  const question = deck.sittings[0].questions[0];
+  const otherQuestion = deck.sittings[0].questions[1];
+
+  it('gives the same panel and score for the same question on the same day', () => {
+    const first = buildPanel('2026-12-23', question);
+    const second = buildPanel('2026-12-23', question);
+    expect(first).toHaveLength(PANEL_SIZE);
+    expect(first).toEqual(second);
+    const firstJudged = judgePanel('watch', first, true);
+    const secondJudged = judgePanel('watch', second, true);
+    expect(firstJudged).toEqual(secondJudged);
+    expect(firstJudged.dots).toHaveLength(PANEL_SIZE);
+  });
+
+  it('gives a different panel for a different day, with a different seed', () => {
+    expect(panelSeed('2026-12-23', question)).not.toBe(panelSeed('2026-12-24', question));
+    expect(buildPanel('2026-12-23', question)).not.toEqual(buildPanel('2026-12-24', question));
+  });
+
+  it('gives a different panel for a different question on the same day', () => {
+    expect(panelSeed('2026-12-23', question)).not.toBe(panelSeed('2026-12-23', otherQuestion));
+    expect(buildPanel('2026-12-23', question)).not.toEqual(buildPanel('2026-12-23', otherQuestion));
+  });
+
+  it('seeds the panel from the day and question, never from the browser or clock', () => {
+    const before = buildPanel('2026-12-23', question);
+    const realRandom = Math.random;
+    Math.random = () => 0.123456;
+    try {
+      expect(buildPanel('2026-12-23', question)).toEqual(before);
+    } finally {
+      Math.random = realRandom;
+    }
+    expect(panelSeed('2026-12-23', question)).toBe(panelSeed('2026-12-23', question));
+  });
+
+  it('keeps every deck question panel-ready with 24 ordinary answers', () => {
+    for (const sitting of deck.sittings) {
+      for (const item of sitting.questions) {
+        expect(extractPanelPool(item).length).toBeGreaterThanOrEqual(2);
+        expect(buildPanel('2026-12-23', item)).toHaveLength(PANEL_SIZE);
+      }
+    }
+  });
+
+  it('keeps the same panel and score after a reload with a saved sitting', () => {
+    const store = memoryStore();
+    const panel = buildPanel('2026-12-23', question);
+    const judged = judgePanel('watch', panel, true);
+    const record = { ...buildSpecimenRecords()[0], questionId: question.id, answer: 'watch', panel, dots: judged.dots, share: judged.share, points: judged.points, tier: judged.tier };
+    const state: SittingState = { dateKey: '2026-12-23', sittingId: 'sitting-01', step: 1, records: [record], startedAt: 1 };
+    saveSitting(store, state);
+    const restored = loadSitting(store, '2026-12-23');
+    expect(restored?.records[0].panel).toEqual(panel);
+    expect(restored?.records[0].points).toBe(judged.points);
+    expect(buildPanel('2026-12-23', question)).toEqual(restored?.records[0].panel);
+    expect(judgePanel('watch', buildPanel('2026-12-23', question), true).points).toBe(restored?.records[0].points);
   });
 });
 

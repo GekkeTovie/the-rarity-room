@@ -4,6 +4,8 @@ export interface Question {
   id: string;
   prompt: string;
   markingNotes: string;
+  /** Optional ordinary answers for the daily crowd panel when the marking notes have no example list. */
+  panelExamples?: string[];
 }
 
 export interface Sitting {
